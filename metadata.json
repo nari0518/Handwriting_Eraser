@@ -1,0 +1,5 @@
+{
+  "name": "Handwriting Eraser",
+  "description": "An app that detects and removes handwritten text from images while preserving printed text and diagrams.",
+  "requestFramePermissions": []
+}
