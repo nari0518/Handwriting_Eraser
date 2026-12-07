@@ -388,6 +388,130 @@ function scene6(): void {
 }
 
 // =========================================================================
+// Scene 7: dense pencil hatching (~60% ink coverage inside the box)
+// =========================================================================
+function scene7(): void {
+  console.log('\nScene 7: dense hatching (ink-dominant box)');
+  const W = 500, H = 400;
+  const img = makeImage(W, H, (x, y) => {
+    const v = 255 - 20 * ((x + y) / (W + H));
+    return [v, v, v - 1];
+  }, 2.0);
+  // vertical hatch lines: 3px every 5px -> 60% coverage, diff vs paper ~38
+  for (let x = 40; x < W; x += 5) {
+    for (let y = 30; y < 370; y++) {
+      for (let dx = 0; dx < 3; dx++) {
+        const i = (y * W + x + dx) * 4;
+        if (x + dx < W) {
+          img.data[i] = 212;
+          img.data[i + 1] = 212;
+          img.data[i + 2] = 214;
+        }
+      }
+    }
+  }
+
+  const boxes = [pxBox(140, 110, 360, 290, W, H)];
+  const outsideBefore = meanLuma(img, 60, 130, 130, 270);
+  eraseHandwriting(img, boxes, { sensitivity: 50 });
+
+  const after = meanLuma(img, 160, 130, 340, 270);
+  check('dense hatching erased', after > 232, `mean=${after.toFixed(1)}`);
+  const beforePaper = 255 - 20 * ((250 + 200) / (W + H));
+  check('gradient level kept in filled area', Math.abs(after - beforePaper) < 8, `after=${after.toFixed(1)} exp=${beforePaper.toFixed(1)}`);
+  // hatching outside the box must be untouched
+  const outsideAfter = meanLuma(img, 60, 130, 130, 270);
+  check('hatching outside box untouched', Math.abs(outsideAfter - outsideBefore) < 2, `before=${outsideBefore.toFixed(1)} after=${outsideAfter.toFixed(1)}`);
+}
+
+// =========================================================================
+// Scene 11: near-solid wide dark mass (diagonal hatch that merges into a
+// solid fill through pixel rounding — closing can't remove it and the
+// classifier sees almost nothing; rim + enclosed-hole path must handle it)
+// =========================================================================
+function scene11(): void {
+  console.log('\nScene 11: near-solid diagonal hatch mass');
+  const W = 500, H = 400;
+  const img = makeImage(W, H, (x, y) => {
+    const v = 255 - 20 * ((x + y) / (W + H));
+    return [v, v, v - 1];
+  }, 2.0);
+  for (let x = -300; x < W + 300; x += 5) {
+    drawLine(img, x, 20, x + 220, 300, 3, [212, 212, 214]);
+  }
+
+  const boxes = [pxBox(140, 110, 360, 290, W, H)];
+  eraseHandwriting(img, boxes, { sensitivity: 50 });
+
+  const after = meanLuma(img, 160, 130, 340, 270);
+  check('near-solid mass erased', after > 222, `mean=${after.toFixed(1)}`);
+}
+
+// =========================================================================
+// Scene 8: sensitivity slider really controls faint-mark detection
+// =========================================================================
+function scene8(): void {
+  console.log('\nScene 8: sensitivity dynamics on very faint marks');
+  const build = (): RasterImage => {
+    const W = 300, H = 200;
+    const im = makeImage(W, H, () => [248, 248, 247], 2.2);
+    drawLine(im, 120, 60, 121, 150, 6, [241, 241, 240]); // diff ~7
+    drawLine(im, 80, 100, 180, 101, 6, [241, 241, 240]);
+    return im;
+  };
+  const box = pxBox(70, 50, 195, 165, 300, 200);
+
+  const hi = build();
+  eraseHandwriting(hi, [box], { sensitivity: 85 });
+  check('faint marks erased at high sensitivity', meanLuma(hi, 117, 80, 125, 120) > 240, `mean=${meanLuma(hi, 117, 80, 125, 120).toFixed(1)}`);
+
+  const lo = build();
+  eraseHandwriting(lo, [box], { sensitivity: 5 });
+  check('faint marks kept at low sensitivity', meanLuma(lo, 117, 80, 125, 120) < 244, `mean=${meanLuma(lo, 117, 80, 125, 120).toFixed(1)}`);
+}
+
+// =========================================================================
+// Scene 9: mid-gray thick blob (below the structural blob threshold)
+// =========================================================================
+function scene9(): void {
+  console.log('\nScene 9: mid-gray thick marker blob (hole filling)');
+  const W = 400, H = 300;
+  const img = makeImage(W, H, () => [250, 250, 249], 2.0);
+  fillRect(img, 150, 100, 195, 150, [200, 200, 205]); // 45x50, diff ~49 (< blobT 55)
+
+  const boxes = [pxBox(140, 90, 245, 160, W, H)];
+  eraseHandwriting(img, boxes, { sensitivity: 50 });
+
+  check('mid-gray thick blob erased', meanLuma(img, 158, 108, 188, 143) > 228, `mean=${meanLuma(img, 158, 108, 188, 143).toFixed(1)}`);
+}
+
+// =========================================================================
+// Scene 10: soft page shadow / curl gradient must survive
+// =========================================================================
+function scene10(): void {
+  console.log('\nScene 10: soft shadow preserved');
+  const W = 400, H = 300;
+  const img = makeImage(W, H, (x, y) => {
+    // smooth shadow bump, up to -45 near (200,150)
+    const d2 = (x - 200) ** 2 + (y - 150) ** 2;
+    const shadow = 45 * Math.exp(-d2 / (2 * 90 * 90));
+    const v = 255 - shadow;
+    return [v, v, v];
+  }, 1.8);
+  drawLine(img, 178, 115, 183, 190, 5, [50, 50, 60]); // handwriting on the shadow
+
+  const before = meanRGB(img, 205, 130, 240, 170)[0]; // clean shadow area inside box
+  const boxes = [pxBox(155, 95, 255, 205, W, H)];
+  eraseHandwriting(img, boxes, { sensitivity: 50 });
+
+  const after = meanRGB(img, 205, 130, 240, 170)[0];
+  check('shadow tone preserved', Math.abs(after - before) < 5, `before=${before.toFixed(1)} after=${after.toFixed(1)}`);
+  const strokeArea = meanLuma(img, 174, 130, 188, 170);
+  const shadowRef = meanLuma(img, 195, 130, 209, 170);
+  check('handwriting on shadow erased', Math.abs(strokeArea - shadowRef) < 9, `stroke=${strokeArea.toFixed(1)} ref=${shadowRef.toFixed(1)}`);
+}
+
+// =========================================================================
 // sanitizeBoxes unit checks
 // =========================================================================
 function sceneSanitize(): void {
@@ -408,6 +532,11 @@ scene3();
 scene4();
 scene5();
 scene6();
+scene7();
+scene8();
+scene9();
+scene10();
+scene11();
 sceneSanitize();
 
 console.log(`\n${passed} passed, ${failed} failed`);

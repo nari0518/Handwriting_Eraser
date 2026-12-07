@@ -60,8 +60,12 @@ const resizeImageForAPI = (dataUrl: string, maxSize: number = 1536): Promise<str
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) { resolve(dataUrl); return; }
+      // Flatten transparency onto white (transparent PNGs would otherwise
+      // composite to black and be misdetected as dense ink).
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL('image/jpeg', 0.8));
+      resolve(canvas.toDataURL('image/jpeg', 0.85));
     };
     img.onerror = () => reject(new Error('Failed to load image for resizing'));
     img.src = dataUrl;
@@ -186,8 +190,10 @@ export default function App() {
 
   /**
    * One structured-output call to Gemini asking for handwriting bounding boxes.
+   * Returns null when the response cannot be parsed (so callers can tell a
+   * failed call apart from a confident "no handwriting").
    */
-  const callDetectionAPI = async (base64Data: string, mimeType: string, prompt: string): Promise<BoundingBox[]> => {
+  const callDetectionAPI = async (base64Data: string, mimeType: string, prompt: string): Promise<BoundingBox[] | null> => {
     const apiCall = ai.models.generateContent({
       model: 'gemini-3.1-pro-preview',
       contents: [
@@ -221,7 +227,7 @@ export default function App() {
       return sanitizeBoxes(parsed.boxes || []);
     } catch (e) {
       console.error("Failed to parse JSON:", jsonStr);
-      return [];
+      return null;
     }
   };
 
@@ -238,6 +244,8 @@ export default function App() {
         canvas.height = img.height;
         const ctx = canvas.getContext('2d');
         if (!ctx) { resolve(dataUrl); return; }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, img.width, img.height);
         ctx.drawImage(img, 0, 0);
         const lw = Math.max(2, Math.round(Math.min(img.width, img.height) / 250));
         const fs = Math.max(12, Math.round(Math.min(img.width, img.height) / 30));
@@ -291,6 +299,9 @@ Each object in the array must have:
 - xmax: Right edge (0-1000)`;
 
     let boundingBoxes = await callDetectionAPI(base64Data, mimeType, detectionPrompt);
+    if (boundingBoxes === null) {
+      throw new Error('AIの応答を解析できませんでした。もう一度お試しください。');
+    }
 
     // ---- Pass 2 (precision mode): verify & correct the boxes with an overlay ----
     if (usePrecise && boundingBoxes.length > 0) {
@@ -303,21 +314,47 @@ Verify and correct it. Return the corrected set of bounding boxes (0-1000 normal
 - Keep every box EXTREMELY TIGHT around the handwriting.
 - ADD tight boxes for any handwritten stroke that the magenta boxes missed.
 - Boxes may still overlap printed LINES (rules, dotted lines, answer-box borders) — those are preserved automatically — but never overlap printed characters.
+${sensitivityInstruction}
 Each object must have: ymin, xmin, ymax, xmax (0-1000).`;
         const refined = await callDetectionAPI(overlayBase64, 'image/jpeg', refinementPrompt);
-        // Trust the refinement when it produced a valid (possibly empty) set.
-        boundingBoxes = refined;
+        // Trust the refinement when it produced a valid (possibly empty) set;
+        // on a parse failure keep the first-pass boxes.
+        if (refined !== null) boundingBoxes = refined;
       } catch (e) {
         console.warn('Refinement pass failed, using first-pass boxes:', e);
       }
     }
 
-    if (boundingBoxes.length === 0) {
-      return { url: imgSrc, hasHandwriting: false }; // No handwritten text found
+    let resultUrl = imgSrc;
+    let hasHandwriting = boundingBoxes.length > 0;
+    if (boundingBoxes.length > 0) {
+      resultUrl = await applyMasks(imgSrc, boundingBoxes, currentSensitivity);
     }
 
-    const maskedUrl = await applyMasks(imgSrc, boundingBoxes, currentSensitivity);
-    return { url: maskedUrl, hasHandwriting: true };
+    // ---- Pass 3 (precision mode): verify the result and clean up leftovers ----
+    // Catches strokes the detection missed (or removed too little of). Also
+    // serves as a second opinion when the earlier passes found nothing.
+    if (usePrecise) {
+      try {
+        const checkUrl = await resizeImageForAPI(resultUrl, 1536);
+        const checkBase64 = checkUrl.split(',')[1];
+        const checkMime = checkUrl.match(/data:(.*?);base64/)?.[1] || 'image/jpeg';
+        const cleanupPrompt = `This image has already been processed to remove handwriting. Some handwriting may remain.
+Find ONLY clear, unambiguous HANDWRITTEN strokes that remain: pencil marks, pen marks, signatures, scribbles, hand-drawn arrows, circles, underlines.
+BE EXTREMELY CONSERVATIVE: printed text, printed numbers, printed symbols, printed diagrams, rules, dotted lines and answer-box borders must NEVER be included — when in doubt, do not include a mark.
+${sensitivityInstruction}
+Return tight boxes (0-1000 normalized) around the remaining handwriting only. If nothing clearly handwritten remains, return an empty "boxes" array.`;
+        const leftovers = await callDetectionAPI(checkBase64, checkMime, cleanupPrompt);
+        if (leftovers !== null && leftovers.length > 0) {
+          resultUrl = await applyMasks(resultUrl, leftovers, currentSensitivity);
+          hasHandwriting = true;
+        }
+      } catch (e) {
+        console.warn('Cleanup pass failed, keeping current result:', e);
+      }
+    }
+
+    return { url: resultUrl, hasHandwriting };
   };
 
   const processImages = async () => {
@@ -362,7 +399,9 @@ Each object must have: ymin, xmin, ymax, xmax (0-1000).`;
           return;
         }
 
-        // Draw original image
+        // Draw original image (flattening transparency onto white)
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, img.width, img.height);
         ctx.drawImage(img, 0, 0);
 
         const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
@@ -617,7 +656,7 @@ Each object must have: ymin, xmin, ymax, xmax (0-1000).`;
                         onChange={(e) => setUsePreciseDetection(e.target.checked)}
                         className="accent-indigo-600 w-4 h-4"
                       />
-                      精密検出（2段階・位置補正あり）
+                      精密検出（多段階・位置補正＋残存チェック）
                     </label>
                   </div>
                 )}

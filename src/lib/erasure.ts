@@ -9,15 +9,27 @@
  * Pipeline per box:
  *  1. Estimate a spatially-varying background with grayscale morphological
  *     closing (thin dark strokes are removed from the estimate, broad shading
- *     is kept) and a robust paper-level plane fit for very thick strokes.
- *  2. Classify ink pixels with noise-adaptive thresholds (bias-corrected
- *     against the closing operator), then flood from confident seeds through
- *     faint pixels (hysteresis) so faint pencil strokes are captured while
- *     light printed shading is not.
- *  3. Detect printed lines crossing the box and protect exactly the pixels
+ *     is kept) and a robust paper-plane fit anchored on the ring's brightest
+ *     cluster (paper gaps inside ink-dominated rings still anchor the fit;
+ *     IRLS rejects adjacent handwriting).
+ *  2. Classify ink pixels with noise-adaptive, bias-corrected thresholds
+ *     (statistics from the ring around the box), then flood from confident
+ *     seeds through faint pixels (hysteresis) so faint pencil strokes are
+ *     captured while light printed shading is not.
+ *  3. Handle wide dark masses (marker fills, solid scribbles, dense hatching
+ *     the closing cannot remove) with a connectivity pass: components of
+ *     "darker than the broad background" pixels that contain a sharp-rim
+ *     seed (rim detection runs on a stroke-cleaned image, so handwriting on
+ *     a soft shadow never drags the shadow into the mask). Enclosed holes
+ *     (the invisible interiors of very thick strokes) are erased as well;
+ *     light areas enclosed by marks are only re-rendered with their local
+ *     background.
+ *  4. Detect printed lines crossing the box and protect exactly the pixels
  *     belonging to those lines (width-aware: extra ink stacked on a line,
- *     e.g. handwriting written on a rule, is still erased).
- *  4. Fill the erased pixels with diffusion inpainting seeded with the local
+ *     e.g. handwriting written on a rule, is still erased; lines that sit in
+ *     an ink-packed band — hatching that merely continues across the margins
+ *     — are not treated as printed lines).
+ *  5. Fill the erased pixels with diffusion inpainting seeded with the local
  *     background, then re-apply the surrounding paper texture statistics.
  */
 
@@ -113,15 +125,27 @@ function morph1D(
   }
 }
 
-/** Grayscale closing (= erosion of dilation): removes thin dark structures. */
-function morphClosing(src: Float32Array, w: number, h: number, r: number): Float32Array {
+/** Grayscale dilation (= local max over a window). */
+function morphDilate(src: Float32Array, w: number, h: number, r: number): Float32Array {
   const tmp = new Float32Array(w * h);
   const out = new Float32Array(w * h);
   morph1D(src, tmp, w, h, r, true, true);
   morph1D(tmp, out, w, h, r, false, true);
-  morph1D(out, tmp, w, h, r, true, false);
+  return out;
+}
+
+/** Grayscale erosion (= local min over a window). */
+function morphErode(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  morph1D(src, tmp, w, h, r, true, false);
   morph1D(tmp, out, w, h, r, false, false);
   return out;
+}
+
+/** Grayscale closing (= erosion of dilation): removes thin dark structures. */
+function morphClosing(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  return morphErode(morphDilate(src, w, h, r), w, h, r);
 }
 
 // ---------------------------------------------------------------------------
@@ -156,9 +180,13 @@ function fitPlane(xs: number[], ys: number[], zs: number[], idx: number[]): Plan
 }
 
 /**
- * Fit planes to ring samples around the box with outlier rejection
- * (handwriting in the ring is rejected as dark outliers). The luma plane
- * selects the inliers; per-channel planes carry the paper color.
+ * Fit planes to ring samples around the box with outlier rejection.
+ * The fit is anchored on the BRIGHT cluster (paper + light shading): when the
+ * ring is dominated by dense ink (hatching, scribbles), a naive robust fit
+ * would lock onto the ink cluster and treat the paper as outliers, which
+ * silently disables every paper-referenced criterion downstream. Samples more
+ * than 25 luma below the ring's near-max are excluded before fitting; the
+ * IRLS then handles remaining contamination (adjacent handwriting).
  */
 function fitPaperPlanes(
   ringX: number[],
@@ -169,7 +197,6 @@ function fitPaperPlanes(
 ): { r: Plane; g: Plane; b: Plane; luma: Plane } {
   const n = ringX.length;
   const ringL = ringR.map((r, i) => luma(r, ringG[i], ringB[i]));
-  let idx = Array.from({ length: n }, (_, i) => i);
   const fallback = (zs: number[]): Plane => {
     let s = 0;
     for (const z of zs) s += z;
@@ -178,6 +205,16 @@ function fitPaperPlanes(
   if (n < 12) {
     return { r: fallback(ringR), g: fallback(ringG), b: fallback(ringB), luma: fallback(ringL) };
   }
+  // Bright-cluster anchor: samples within 25 luma of the ring's near-max.
+  // The near-max is taken at the 99.5th percentile so that even a handful of
+  // paper-gap pixels inside ink-dominated rings (dense hatching) anchor the
+  // fit on paper, while single noise spikes cannot drag the anchor up.
+  const lSorted = [...ringL].sort((a, b) => b - a);
+  const nearMax = lSorted[Math.floor(n * 0.005)] ?? lSorted[0];
+  let idx: number[] = [];
+  for (let i = 0; i < n; i++) if (ringL[i] >= nearMax - 25) idx.push(i);
+  if (idx.length < 12) idx = Array.from({ length: n }, (_, i) => i);
+
   let lumaPlane = fitPlane(ringX, ringY, ringL, idx);
   for (let round = 0; round < 2; round++) {
     const res = idx.map((i) => Math.abs(ringL[i] - evalPlane(lumaPlane, ringX[i], ringY[i])));
@@ -312,6 +349,19 @@ function detectCrossingLines(
       t = Math.max(t, dn - up + 1);
     }
     t = clamp(t, 1, 10);
+    // Isolation check: a real printed line sits in a mostly-empty band.
+    // When the band around the path is packed with ink (hatching, dense
+    // scribbles that merely happen to continue across both margins), this is
+    // not a printed line — protecting it would preserve handwriting.
+    let band = 0, bandInk = 0;
+    for (const x of [l0, l0 + 1, r1 - 1, r1]) {
+      const yc = Math.round(yL + ((yR - yL) * (x - xL)) / span);
+      for (let y = Math.max(0, yc - t - 4); y <= Math.min(rh - 1, yc + t + 4); y++) {
+        band++;
+        if (cand[y * rw + x]) bandInk++;
+      }
+    }
+    if (band === 0 || bandInk / band > 0.45) continue;
     lines.push({
       horizontal: true,
       p0: yL,
@@ -386,6 +436,16 @@ function detectCrossingLines(
       t = Math.max(t, rt - lf + 1);
     }
     t = clamp(t, 1, 10);
+    // Same isolation check as for horizontal lines.
+    let band = 0, bandInk = 0;
+    for (const y of [t0, t0 + 1, b1 - 1, b1]) {
+      const xc = Math.round(xT + ((xB - xT) * (y - yT)) / span);
+      for (let x = Math.max(0, xc - t - 4); x <= Math.min(rw - 1, xc + t + 4); x++) {
+        band++;
+        if (cand[y * rw + x]) bandInk++;
+      }
+    }
+    if (band === 0 || bandInk / band > 0.45) continue;
     lines.push({
       horizontal: false,
       p0: xT,
@@ -414,7 +474,9 @@ export function eraseHandwriting(
   const stats: EraseStats = { boxesProcessed: 0, pixelsErased: 0, pixelsProtected: 0 };
   const sens = clamp(options.sensitivity ?? 50, 0, 100);
   // Higher sensitivity -> lower thresholds (catch fainter marks).
-  const thrMul = 1.3 - 0.65 * (sens / 100);
+  // Wide range so the slider really means something: at 0 only obvious marks
+  // are erased (~2x thresholds), at 100 even barely-visible traces go (~0.5x).
+  const thrMul = 2.0 - 1.5 * (sens / 100);
 
   for (const box of sanitizeBoxes(boxes)) {
     const r = eraseBox(img, box, thrMul);
@@ -444,7 +506,7 @@ function eraseBox(
   if (bw < 2 || bh < 2) return { erased: 0, protected: 0 };
 
   // Detection region = box + padding (context for background & line margins).
-  const P = 8;
+  const P = 24;
   const rx0 = Math.max(0, ix0 - P);
   const ry0 = Math.max(0, iy0 - P);
   const rx1 = Math.min(W, ix1 + P);
@@ -506,28 +568,49 @@ function eraseBox(
   // --- Noise-adaptive thresholds ---
   // The closing operator has a systematic positive bias on noisy paper
   // (it always returns >= the input), so center the residual by its median
-  // before deriving thresholds from the noise level.
+  // before deriving thresholds from the noise level. All statistics are
+  // estimated on the ring outside the box: when a box is packed with dense
+  // ink (hatching, filled-in answers — easily >50% coverage), region-wide
+  // statistics would be dominated by the ink itself and faint strokes would
+  // silently stop being detected.
+  const useRing = ringX.length >= 24;
   const resVals: number[] = [];
-  for (let i = 0; i < rw * rh; i++) resVals.push(bgLum[i] - lum[i]);
+  const cdistRaw: number[] = [];
+  const cdistAt = (i: number) =>
+    Math.abs(rArr[i] - bgR[i]) + Math.abs(gArr[i] - bgG[i]) + Math.abs(bArr[i] - bgB[i]);
+  if (useRing) {
+    for (let k = 0; k < ringX.length; k++) {
+      const i = ringY[k] * rw + ringX[k];
+      resVals.push(bgLum[i] - lum[i]);
+      cdistRaw.push(cdistAt(i));
+    }
+  } else {
+    for (let i = 0; i < rw * rh; i++) {
+      resVals.push(bgLum[i] - lum[i]);
+      cdistRaw.push(cdistAt(i));
+    }
+  }
   const sorted = [...resVals].sort((a, b) => a - b);
-  const med = sorted[Math.floor(sorted.length / 2)] || 0;
-  const q25 = sorted[Math.floor(sorted.length * 0.25)] || 0;
-  const q75 = sorted[Math.floor(sorted.length * 0.75)] || 0;
-  const sigma = clamp((q75 - q25) / 1.349, 0.8, 20);
+  // Quantile-based estimates. The lower quantiles belong to the paper cluster
+  // even when ink covers much of the sampling area (dense hatching extends
+  // into the ring as well). For the paper cluster ~ N(bias, sigma):
+  //   p10 = bias - 1.28*sigma, p25 = bias - 0.67*sigma
+  // which gives sigma = (p25 - p10) / 0.607 and bias = p10 + 2.47*(p25 - p10).
+  const n0 = sorted.length || 1;
+  const p10 = sorted[Math.floor(n0 * 0.1)] ?? 0;
+  const p25 = sorted[Math.floor(n0 * 0.25)] ?? 0;
+  const sigma = clamp((p25 - p10) / 0.607, 0.8, 20);
+  const bias = p10 + 2.47 * (p25 - p10);
 
   // Same bias correction for the color distance to the closing background.
-  const cdistVals: number[] = [];
-  for (let i = 0; i < rw * rh; i++) {
-    cdistVals.push(
-      Math.abs(rArr[i] - bgR[i]) + Math.abs(gArr[i] - bgG[i]) + Math.abs(bArr[i] - bgB[i]),
-    );
-  }
-  const cSorted = [...cdistVals].sort((a, b) => a - b);
-  const cMed = cSorted[Math.floor(cSorted.length / 2)] || 0;
+  const cSorted = [...cdistRaw].sort((a, b) => a - b);
+  const cn = cSorted.length || 1;
+  const cP10 = cSorted[Math.floor(cn * 0.1)] ?? 0;
+  const cP25 = cSorted[Math.floor(cn * 0.25)] ?? 0;
+  const cBias = cP10 + 2.47 * (cP25 - cP10);
 
   const coreT = Math.max(5, 2.8 * sigma) * thrMul;
   const looseT = Math.max(3, 2.0 * sigma) * thrMul;
-  const blobT = 55 * thrMul;
   const colorCoreT = coreT * 2.6;
   const colorLooseT = looseT * 2.6;
 
@@ -536,17 +619,36 @@ function eraseBox(
   const core = new Uint8Array(n);
   const cand = new Uint8Array(n); // flood candidates (loose | blob)
   const isBlob = new Uint8Array(n);
+  const darkA = new Float32Array(n); // bias-corrected darkness, reused later
   for (let i = 0; i < n; i++) {
-    const dark = bgLum[i] - lum[i] - med;
-    const cdist = Math.max(0, cdistVals[i] - cMed);
-    const x = i % rw;
-    const y = (i / rw) | 0;
-    const blob = evalPlane(planes.luma, x, y) - lum[i] > blobT;
-    if (blob) isBlob[i] = 1;
+    const dark = bgLum[i] - lum[i] - bias;
+    darkA[i] = dark;
+    const cdist = Math.max(0, cdistAt(i) - cBias);
     const isCore = dark > coreT || cdist > colorCoreT;
     const isLoose = dark > looseT || cdist > colorLooseT;
     if (isCore) core[i] = 1;
-    if (isLoose || blob) cand[i] = 1;
+    if (isLoose) cand[i] = 1;
+  }
+
+  // Thick dark masses (marker fills, solid scribbles, dense hatching that the
+  // closing cannot remove): sharp-rim detection on a stroke-cleaned image --
+  // core pixels are replaced by the background first, so thin strokes and
+  // handwriting sitting on a soft shadow never qualify as a rim (they would
+  // otherwise drag the surrounding shadow into the mask). The range window
+  // responds only to the mass's own boundary.
+  const lumClean = new Float32Array(n);
+  for (let i = 0; i < n; i++) lumClean[i] = core[i] ? bgLum[i] : lum[i];
+  const lumMax = morphDilate(lumClean, rw, rh, 10);
+  const lumMin = morphErode(lumClean, rw, rh, 10);
+  for (let i = 0; i < n; i++) {
+    const x = i % rw;
+    const y = (i / rw) | 0;
+    const blob =
+      lumMax[i] - lumMin[i] > 24 && evalPlane(planes.luma, x, y) - lum[i] > 30;
+    if (blob) {
+      isBlob[i] = 1;
+      cand[i] = 1;
+    }
   }
 
   // --- Crossing printed lines (from pristine data) ---
@@ -684,9 +786,103 @@ function eraseBox(
           }
         }
       }
-      // Too small: treat as paper noise and unmark.
-      if (comp.length < 12) {
+      // Too small to be a stroke, or too faint for the current sensitivity
+      // level (paper noise / barely-visible marks at low sensitivity):
+      // treat as paper and unmark.
+      let dsum = 0;
+      for (const ci of comp) dsum += darkA[ci];
+      if (comp.length < 12 || dsum / comp.length < 0.85 * coreT) {
         for (const ci of comp) mask[ci] = 0;
+      }
+    }
+  }
+
+  const masked: number[] = [];
+
+  // --- Wide dark masses: connectivity pass ---
+  // Components of "darker than the broad background by >30" pixels that
+  // contain a sharp-rim seed (isBlob) become mask, including their interiors
+  // even when they cross the box border or are invisible to the closing.
+  // Smooth dark areas (soft shadows) have no sharp-rim seed and never enter
+  // the mask through this pass.
+  const mass = new Uint8Array(n);
+  const q: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (isBlob[i] && !core[i] && !protect[i]) {
+      mass[i] = 1;
+      q.push(i);
+    }
+  }
+  while (q.length) {
+    const i = q.pop() as number;
+    const x = i % rw;
+    const y = (i / rw) | 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      const ny = y + dy;
+      if (ny < 0 || ny >= rh) continue;
+      for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx;
+        if (nx < 0 || nx >= rw) continue;
+        const j = ny * rw + nx;
+        if (mass[j] || core[j] || protect[j]) continue;
+        if (evalPlane(planes.luma, nx, ny) - lum[j] > 30) {
+          mass[j] = 1;
+          q.push(j);
+        }
+      }
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (mass[i] && !mask[i]) {
+      mask[i] = 3;
+      masked.push(i);
+    }
+  }
+
+  // --- Fill enclosed holes ---
+  // Very thick strokes escape the classification above: the closing-based
+  // background follows their interior (too wide to be removed), so only their
+  // boundary is detected. Any non-masked area fully enclosed by erased ink is
+  // therefore erased as well. The fill reconstructs the local background
+  // there, so paper or printed shading enclosed by a circled mark is simply
+  // re-rendered — only genuine stroke interiors disappear. Protected
+  // (printed-line) pixels act as barriers, so a rule passing through such a
+  // region survives.
+  const reach = new Uint8Array(n);
+  const queue: number[] = [];
+  const trySeed = (x: number, y: number) => {
+    const i = y * rw + x;
+    if (!mask[i] && !protect[i] && !reach[i]) {
+      reach[i] = 1;
+      queue.push(i);
+    }
+  };
+  for (let x = bx0; x < bx1; x++) {
+    trySeed(x, by0);
+    trySeed(x, by1 - 1);
+  }
+  for (let y = by0; y < by1; y++) {
+    trySeed(bx0, y);
+    trySeed(bx1 - 1, y);
+  }
+  for (let q = 0; q < queue.length; q++) {
+    const i = queue[q];
+    const x = i % rw;
+    const y = (i / rw) | 0;
+    const nbrs = [x > bx0 ? i - 1 : -1, x < bx1 - 1 ? i + 1 : -1, y > by0 ? i - rw : -1, y < by1 - 1 ? i + rw : -1];
+    for (const j of nbrs) {
+      if (j < 0 || mask[j] || protect[j] || reach[j]) continue;
+      reach[j] = 1;
+      queue.push(j);
+    }
+  }
+  const hole = new Uint8Array(n);
+  for (let y = by0; y < by1; y++) {
+    for (let x = bx0; x < bx1; x++) {
+      const i = y * rw + x;
+      if (!mask[i] && !protect[i] && !reach[i]) {
+        mask[i] = 3;
+        hole[i] = 1;
       }
     }
   }
@@ -722,21 +918,21 @@ function eraseBox(
   if (erased === 0 && protectedCount === 0) return { erased: 0, protected: 0 };
 
   // --- Texture-matched diffusion inpainting ---
-  const masked: number[] = [];
   for (let y = by0; y < by1; y++) {
     for (let x = bx0; x < bx1; x++) {
       const i = y * rw + x;
       if (!mask[i]) continue;
       masked.push(i);
-      if (isBlob[i]) {
-        // Thick marks: the closing background is contaminated by the mark
-        // itself, so seed from the paper plane instead.
+      if ((isBlob[i] || mass[i] || hole[i]) && evalPlane(planes.luma, x, y) - lum[i] > 30) {
+        // Dark thick marks (and their enclosed interiors): the closing
+        // background is contaminated by the mark itself, so seed from the
+        // paper plane instead.
         rArr[i] = evalPlane(planes.r, x, y);
         gArr[i] = evalPlane(planes.g, x, y);
         bArr[i] = evalPlane(planes.b, x, y);
       } else {
-        // Thin marks: the closing background is locally accurate (keeps
-        // shading and gradients).
+        // Thin marks (and enclosed light areas): the closing background is
+        // locally accurate (keeps shading and gradients).
         rArr[i] = bgR[i];
         gArr[i] = bgG[i];
         bArr[i] = bgB[i];
