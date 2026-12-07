@@ -5,6 +5,7 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerSrc from 'pdfjs-dist/build/pdf.worker.mjs?url';
 import JSZip from 'jszip';
 import { jsPDF } from 'jspdf';
+import { eraseHandwriting, sanitizeBoxes, type BoundingBox } from './lib/erasure';
 
 // Initialize PDF.js worker
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
@@ -12,16 +13,29 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerSrc;
 // Initialize Gemini API
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-type BoundingBox = {
-  ymin: number;
-  xmin: number;
-  ymax: number;
-  xmax: number;
-};
-
 type ProcessedResult = {
   url: string;
   hasHandwriting: boolean;
+};
+
+const BOX_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    boxes: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          ymin: { type: Type.INTEGER, description: 'Top edge coordinate (0-1000)' },
+          xmin: { type: Type.INTEGER, description: 'Left edge coordinate (0-1000)' },
+          ymax: { type: Type.INTEGER, description: 'Bottom edge coordinate (0-1000)' },
+          xmax: { type: Type.INTEGER, description: 'Right edge coordinate (0-1000)' },
+        },
+        required: ['ymin', 'xmin', 'ymax', 'xmax'],
+      },
+    },
+  },
+  required: ['boxes'],
 };
 
 const resizeImageForAPI = (dataUrl: string, maxSize: number = 1536): Promise<string> => {
@@ -46,8 +60,12 @@ const resizeImageForAPI = (dataUrl: string, maxSize: number = 1536): Promise<str
       canvas.height = height;
       const ctx = canvas.getContext('2d');
       if (!ctx) { resolve(dataUrl); return; }
+      // Flatten transparency onto white (transparent PNGs would otherwise
+      // composite to black and be misdetected as dense ink).
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, width, height);
       ctx.drawImage(img, 0, 0, width, height);
-      resolve(canvas.toDataURL('image/jpeg', 0.8));
+      resolve(canvas.toDataURL('image/jpeg', 0.85));
     };
     img.onerror = () => reject(new Error('Failed to load image for resizing'));
     img.src = dataUrl;
@@ -63,6 +81,7 @@ export default function App() {
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [fileLoadProgress, setFileLoadProgress] = useState({ current: 0, total: 0 });
   const [sensitivity, setSensitivity] = useState<number>(50);
+  const [usePreciseDetection, setUsePreciseDetection] = useState<boolean>(true);
   const [isOriginalPdf, setIsOriginalPdf] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -169,18 +188,12 @@ export default function App() {
     }
   };
 
-  const processSingleImage = async (imgSrc: string, currentSensitivity: number): Promise<ProcessedResult> => {
-    // Resize image for API to prevent payload too large errors and speed up processing
-    const resizedDataUrl = await resizeImageForAPI(imgSrc, 1536);
-    const base64Data = resizedDataUrl.split(',')[1];
-    const mimeType = resizedDataUrl.match(/data:(.*?);base64/)?.[1] || 'image/jpeg';
-
-    const sensitivityInstruction = currentSensitivity > 70 
-      ? "Be highly sensitive. Detect ALL possible handwritten text, hand-drawn diagrams, tiny notes, faint scribbles, and signatures."
-      : currentSensitivity < 30 
-      ? "Be very conservative. Only detect large, clear, and obvious handwritten text and diagrams."
-      : "Detect clear handwritten text, hand-drawn diagrams, notes, and signatures.";
-
+  /**
+   * One structured-output call to Gemini asking for handwriting bounding boxes.
+   * Returns null when the response cannot be parsed (so callers can tell a
+   * failed call apart from a confident "no handwriting").
+   */
+  const callDetectionAPI = async (base64Data: string, mimeType: string, prompt: string): Promise<BoundingBox[] | null> => {
     const apiCall = ai.models.generateContent({
       model: 'gemini-3.1-pro-preview',
       contents: [
@@ -190,46 +203,15 @@ export default function App() {
             mimeType: mimeType,
           },
         },
-        {
-          text: `Analyze this image and find ALL handwritten text AND hand-drawn diagrams/illustrations. Ignore printed text, printed diagrams, straight printed lines, DOTTED LINES (点線), ANSWER BOXES (解答欄), and other non-handwritten elements.
-${sensitivityInstruction}
-Return a JSON object with a "boxes" array representing the bounding boxes of the handwritten text and hand-drawn diagrams.
-CRITICAL INSTRUCTIONS FOR BOUNDING BOXES:
-1. Make the boxes EXTREMELY TIGHT around the handwriting and hand-drawn lines.
-2. Output MANY SMALL boxes (e.g., character by character or word by word) rather than grouping large areas together. This is crucial to avoid covering nearby printed text or dotted lines.
-3. DO NOT include printed text, dotted lines, or answer box lines inside the boxes. If handwriting touches a printed line, make the box as small as possible to minimize overlap.
-Each object in the array must have:
-- ymin: Top edge (0-1000)
-- xmin: Left edge (0-1000)
-- ymax: Bottom edge (0-1000)
-- xmax: Right edge (0-1000)`,
-        },
+        { text: prompt },
       ],
       config: {
         responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            boxes: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  ymin: { type: Type.INTEGER, description: 'Top edge coordinate (0-1000)' },
-                  xmin: { type: Type.INTEGER, description: 'Left edge coordinate (0-1000)' },
-                  ymax: { type: Type.INTEGER, description: 'Bottom edge coordinate (0-1000)' },
-                  xmax: { type: Type.INTEGER, description: 'Right edge coordinate (0-1000)' },
-                },
-                required: ['ymin', 'xmin', 'ymax', 'xmax'],
-              },
-            },
-          },
-          required: ['boxes'],
-        },
+        responseSchema: BOX_RESPONSE_SCHEMA,
       },
     });
 
-    const timeoutPromise = new Promise<any>((_, reject) => 
+    const timeoutPromise = new Promise<any>((_, reject) =>
       setTimeout(() => reject(new Error("APIリクエストがタイムアウトしました。画像が複雑すぎるか、サーバーが混雑しています。")), 60000)
     );
 
@@ -239,21 +221,140 @@ Each object in the array must have:
     if (jsonStr.startsWith('```')) {
       jsonStr = jsonStr.replace(/^```(?:json)?\n/, '').replace(/\n```$/, '');
     }
-    
-    let boundingBoxes: BoundingBox[] = [];
+
     try {
       const parsed = JSON.parse(jsonStr);
-      boundingBoxes = parsed.boxes || [];
+      return sanitizeBoxes(parsed.boxes || []);
     } catch (e) {
       console.error("Failed to parse JSON:", jsonStr);
+      return null;
+    }
+  };
+
+  /**
+   * Render detection boxes as magenta overlays so the model can verify and
+   * correct them in the second (precision) pass.
+   */
+  const buildBoxOverlay = (dataUrl: string, boxes: BoundingBox[]): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) { resolve(dataUrl); return; }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, img.width, img.height);
+        ctx.drawImage(img, 0, 0);
+        const lw = Math.max(2, Math.round(Math.min(img.width, img.height) / 250));
+        const fs = Math.max(12, Math.round(Math.min(img.width, img.height) / 30));
+        ctx.lineWidth = lw;
+        ctx.font = `bold ${fs}px sans-serif`;
+        boxes.forEach((b, i) => {
+          const x = (b.xmin / 1000) * img.width;
+          const y = (b.ymin / 1000) * img.height;
+          const w = ((b.xmax - b.xmin) / 1000) * img.width;
+          const h = ((b.ymax - b.ymin) / 1000) * img.height;
+          ctx.strokeStyle = 'magenta';
+          ctx.fillStyle = 'magenta';
+          ctx.strokeRect(x, y, w, h);
+          const labelY = y - lw - 2 > fs ? y - lw - 2 : y + fs + lw;
+          ctx.fillText(String(i + 1), x + lw, labelY);
+        });
+        resolve(canvas.toDataURL('image/jpeg', 0.92));
+      };
+      img.onerror = () => reject(new Error('Failed to build overlay'));
+      img.src = dataUrl;
+    });
+  };
+
+  const processSingleImage = async (imgSrc: string, currentSensitivity: number, usePrecise: boolean): Promise<ProcessedResult> => {
+    // Resize image for API to prevent payload too large errors and speed up processing
+    const resizedDataUrl = await resizeImageForAPI(imgSrc, 1536);
+    const base64Data = resizedDataUrl.split(',')[1];
+    const mimeType = resizedDataUrl.match(/data:(.*?);base64/)?.[1] || 'image/jpeg';
+
+    const sensitivityInstruction = currentSensitivity > 70 
+      ? "Be highly sensitive. Detect ALL possible handwritten text, hand-drawn diagrams, tiny notes, faint pencil marks, faint scribbles, and signatures — even if barely visible."
+      : currentSensitivity < 30 
+      ? "Be very conservative. Only detect large, clear, and obvious handwritten text and diagrams."
+      : "Detect clear handwritten text, hand-drawn diagrams, notes, and signatures. Also detect reasonably visible pencil marks.";
+
+    // ---- Pass 1: detection ----
+    const detectionPrompt = `Analyze this image and find ALL handwritten text AND hand-drawn diagrams/illustrations (pencil, pen, colored pen, signatures, scribbles, hand-drawn arrows, circles, underlines).
+DO NOT include printed text, printed numbers, printed symbols, or printed diagrams in the boxes.
+Printed LINES (rules/罫線, dotted lines/点線, answer-box borders/解答欄) MAY be included inside boxes — they are preserved automatically during erasure — but still keep boxes tight.
+${sensitivityInstruction}
+Return a JSON object with a "boxes" array representing the bounding boxes of the handwritten strokes.
+CRITICAL INSTRUCTIONS FOR BOUNDING BOXES:
+1. Make the boxes EXTREMELY TIGHT around the handwriting strokes — no extra margin.
+2. Output MANY SMALL boxes (per character, per stroke, or per short word) rather than grouping large areas together. This is crucial to avoid covering nearby printed text characters.
+3. If handwriting runs near or across printed TEXT characters, split the handwriting into several small boxes so that the printed characters stay outside the boxes.
+4. If handwriting overlaps a printed line (rule, dotted line, answer-box border), it is fine for the box to include that line segment — the line will be preserved automatically — but do not include printed characters.
+Each object in the array must have:
+- ymin: Top edge (0-1000)
+- xmin: Left edge (0-1000)
+- ymax: Bottom edge (0-1000)
+- xmax: Right edge (0-1000)`;
+
+    let boundingBoxes = await callDetectionAPI(base64Data, mimeType, detectionPrompt);
+    if (boundingBoxes === null) {
+      throw new Error('AIの応答を解析できませんでした。もう一度お試しください。');
     }
 
-    if (boundingBoxes.length === 0) {
-      return { url: imgSrc, hasHandwriting: false }; // No handwritten text found
+    // ---- Pass 2 (precision mode): verify & correct the boxes with an overlay ----
+    if (usePrecise && boundingBoxes.length > 0) {
+      try {
+        const overlayDataUrl = await buildBoxOverlay(resizedDataUrl, boundingBoxes);
+        const overlayBase64 = overlayDataUrl.split(',')[1];
+        const refinementPrompt = `This image shows previously detected handwriting regions drawn as magenta rectangles with index numbers. The detection may contain errors.
+Verify and correct it. Return the corrected set of bounding boxes (0-1000 normalized):
+- SHRINK or REMOVE boxes that cover printed text characters, printed numbers, or printed symbols — a box must cover ONLY handwritten strokes / hand-drawn lines.
+- Keep every box EXTREMELY TIGHT around the handwriting.
+- ADD tight boxes for any handwritten stroke that the magenta boxes missed.
+- Boxes may still overlap printed LINES (rules, dotted lines, answer-box borders) — those are preserved automatically — but never overlap printed characters.
+${sensitivityInstruction}
+Each object must have: ymin, xmin, ymax, xmax (0-1000).`;
+        const refined = await callDetectionAPI(overlayBase64, 'image/jpeg', refinementPrompt);
+        // Trust the refinement when it produced a valid (possibly empty) set;
+        // on a parse failure keep the first-pass boxes.
+        if (refined !== null) boundingBoxes = refined;
+      } catch (e) {
+        console.warn('Refinement pass failed, using first-pass boxes:', e);
+      }
     }
 
-    const maskedUrl = await applyMasks(imgSrc, boundingBoxes);
-    return { url: maskedUrl, hasHandwriting: true };
+    let resultUrl = imgSrc;
+    let hasHandwriting = boundingBoxes.length > 0;
+    if (boundingBoxes.length > 0) {
+      resultUrl = await applyMasks(imgSrc, boundingBoxes, currentSensitivity);
+    }
+
+    // ---- Pass 3 (precision mode): verify the result and clean up leftovers ----
+    // Catches strokes the detection missed (or removed too little of). Also
+    // serves as a second opinion when the earlier passes found nothing.
+    if (usePrecise) {
+      try {
+        const checkUrl = await resizeImageForAPI(resultUrl, 1536);
+        const checkBase64 = checkUrl.split(',')[1];
+        const checkMime = checkUrl.match(/data:(.*?);base64/)?.[1] || 'image/jpeg';
+        const cleanupPrompt = `This image has already been processed to remove handwriting. Some handwriting may remain.
+Find ONLY clear, unambiguous HANDWRITTEN strokes that remain: pencil marks, pen marks, signatures, scribbles, hand-drawn arrows, circles, underlines.
+BE EXTREMELY CONSERVATIVE: printed text, printed numbers, printed symbols, printed diagrams, rules, dotted lines and answer-box borders must NEVER be included — when in doubt, do not include a mark.
+${sensitivityInstruction}
+Return tight boxes (0-1000 normalized) around the remaining handwriting only. If nothing clearly handwritten remains, return an empty "boxes" array.`;
+        const leftovers = await callDetectionAPI(checkBase64, checkMime, cleanupPrompt);
+        if (leftovers !== null && leftovers.length > 0) {
+          resultUrl = await applyMasks(resultUrl, leftovers, currentSensitivity);
+          hasHandwriting = true;
+        }
+      } catch (e) {
+        console.warn('Cleanup pass failed, keeping current result:', e);
+      }
+    }
+
+    return { url: resultUrl, hasHandwriting };
   };
 
   const processImages = async () => {
@@ -268,7 +369,7 @@ Each object in the array must have:
       for (let i = 0; i < selectedImages.length; i++) {
         if (newProcessedImages[i] !== null) continue; // Skip already processed
         setProcessingProgress({ current: i + 1, total: selectedImages.length });
-        const result = await processSingleImage(selectedImages[i], sensitivity);
+        const result = await processSingleImage(selectedImages[i], sensitivity, usePreciseDetection);
         newProcessedImages[i] = result;
         setProcessedImages([...newProcessedImages]); // Update state to show progress
       }
@@ -280,7 +381,7 @@ Each object in the array must have:
     }
   };
 
-  const applyMasks = (imgSrc: string, boxes: BoundingBox[]): Promise<string> => {
+  const applyMasks = (imgSrc: string, boxes: BoundingBox[], currentSensitivity: number): Promise<string> => {
     return new Promise((resolve, reject) => {
       const img = new Image();
       img.onload = () => {
@@ -298,126 +399,20 @@ Each object in the array must have:
           return;
         }
 
-        // Draw original image
+        // Draw original image (flattening transparency onto white)
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, img.width, img.height);
         ctx.drawImage(img, 0, 0);
-        
+
         const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const data = imageData.data;
-
-        const getPixel = (px: number, py: number) => {
-          px = Math.max(0, Math.min(canvas.width - 1, Math.floor(px)));
-          py = Math.max(0, Math.min(canvas.height - 1, Math.floor(py)));
-          const idx = (py * canvas.width + px) * 4;
-          return [data[idx], data[idx+1], data[idx+2]];
-        };
-
-        // Apply masks
-        boxes.forEach((box) => {
-          // Convert normalized coordinates (0-1000) to pixel coordinates
-          const x = (box.xmin / 1000) * img.width;
-          const y = (box.ymin / 1000) * img.height;
-          const width = ((box.xmax - box.xmin) / 1000) * img.width;
-          const height = ((box.ymax - box.ymin) / 1000) * img.height;
-
-          // Extremely tight padding
-          const pad = 1;
-          const drawX = Math.floor(Math.max(0, x - pad));
-          const drawY = Math.floor(Math.max(0, y - pad));
-          const drawW = Math.floor(Math.min(img.width - drawX, width + pad * 2));
-          const drawH = Math.floor(Math.min(img.height - drawY, height + pad * 2));
-
-          // Sample perimeter to find the true paper color
-          const perimeterPixels: {r: number, g: number, b: number, l: number}[] = [];
-          
-          for (let px = drawX; px <= drawX + drawW; px += 2) {
-             const p1 = getPixel(px, drawY - 2);
-             perimeterPixels.push({r: p1[0], g: p1[1], b: p1[2], l: p1[0]+p1[1]+p1[2]});
-             const p2 = getPixel(px, drawY + drawH + 2);
-             perimeterPixels.push({r: p2[0], g: p2[1], b: p2[2], l: p2[0]+p2[1]+p2[2]});
-          }
-          for (let py = drawY; py <= drawY + drawH; py += 2) {
-             const p1 = getPixel(drawX - 2, py);
-             perimeterPixels.push({r: p1[0], g: p1[1], b: p1[2], l: p1[0]+p1[1]+p1[2]});
-             const p2 = getPixel(drawX + drawW + 2, py);
-             perimeterPixels.push({r: p2[0], g: p2[1], b: p2[2], l: p2[0]+p2[1]+p2[2]});
-          }
-          
-          // Sort by lightness descending (lightest first)
-          perimeterPixels.sort((a, b) => b.l - a.l);
-          
-          // Discard top 10% (glare/noise) and bottom 40% (intersecting lines/text)
-          const startIndex = Math.floor(perimeterPixels.length * 0.1);
-          const endIndex = Math.floor(perimeterPixels.length * 0.6);
-          const validPixels = perimeterPixels.slice(startIndex, endIndex);
-          
-          let bgR = 0, bgG = 0, bgB = 0;
-          if (validPixels.length > 0) {
-            for (let i = 0; i < validPixels.length; i++) {
-              bgR += validPixels[i].r;
-              bgG += validPixels[i].g;
-              bgB += validPixels[i].b;
-            }
-            bgR = Math.round(bgR / validPixels.length);
-            bgG = Math.round(bgG / validPixels.length);
-            bgB = Math.round(bgB / validPixels.length);
-          } else {
-            bgR = 255; bgG = 255; bgB = 255;
-          }
-
-          const bgLightness = (bgR + bgG + bgB) / 3;
-          
-          // Pass 1: Identify ink pixels
-          const isInk = new Uint8Array(drawW * drawH);
-          for (let py = 0; py < drawH; py++) {
-            for (let px = 0; px < drawW; px++) {
-              const idx = ((drawY + py) * canvas.width + (drawX + px)) * 4;
-              const r = data[idx];
-              const g = data[idx+1];
-              const b = data[idx+2];
-              const lightness = (r + g + b) / 3;
-              
-              const colorDiff = Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB);
-              
-              // Lower threshold to catch faint pencil marks and thin lines
-              if (bgLightness - lightness > 8 || colorDiff > 20) {
-                isInk[py * drawW + px] = 1;
-              }
-            }
-          }
-
-          // Pass 2: Dilate and replace
-          for (let py = 0; py < drawH; py++) {
-            for (let px = 0; px < drawW; px++) {
-              let replace = false;
-              // Check 3x3 neighborhood (dilation) to catch faint edges without destroying nearby printed text
-              for (let dy = -1; dy <= 1; dy++) {
-                for (let dx = -1; dx <= 1; dx++) {
-                  const ny = py + dy;
-                  const nx = px + dx;
-                  if (ny >= 0 && ny < drawH && nx >= 0 && nx < drawW) {
-                    if (isInk[ny * drawW + nx]) {
-                      replace = true;
-                      break;
-                    }
-                  }
-                }
-                if (replace) break;
-              }
-
-              if (replace) {
-                const idx = ((drawY + py) * canvas.width + (drawX + px)) * 4;
-                // Replace with background color, adding a little noise to match paper
-                const noise = (Math.random() - 0.5) * 6;
-                data[idx] = Math.min(255, Math.max(0, bgR + noise));
-                data[idx+1] = Math.min(255, Math.max(0, bgG + noise));
-                data[idx+2] = Math.min(255, Math.max(0, bgB + noise));
-              }
-            }
-          }
-        });
+        eraseHandwriting(
+          { data: imageData.data, width: imageData.width, height: imageData.height },
+          boxes,
+          { sensitivity: currentSensitivity },
+        );
 
         ctx.putImageData(imageData, 0, 0);
-        resolve(canvas.toDataURL('image/jpeg', 0.9));
+        resolve(canvas.toDataURL('image/jpeg', 0.95));
       };
       img.onerror = () => reject(new Error('Failed to load image for processing'));
       img.src = imgSrc;
@@ -637,7 +632,7 @@ Each object in the array must have:
 
                 {/* Parameters */}
                 {!isProcessing && hasUnprocessed && (
-                  <div className="pt-4 border-t border-neutral-100 flex items-center gap-4">
+                  <div className="pt-4 border-t border-neutral-100 flex flex-wrap items-center gap-4">
                     <div className="flex items-center gap-2 text-sm font-medium text-neutral-700">
                       <SlidersHorizontal className="w-4 h-4" />
                       検出感度:
@@ -654,6 +649,15 @@ Each object in the array must have:
                     <span className="text-xs text-neutral-400 ml-2">
                       {sensitivity > 70 ? '(高: 小さなメモや薄い文字も検出)' : sensitivity < 30 ? '(低: はっきりした文字のみ検出)' : '(標準)'}
                     </span>
+                    <label className="flex items-center gap-2 text-sm text-neutral-700 cursor-pointer ml-auto">
+                      <input
+                        type="checkbox"
+                        checked={usePreciseDetection}
+                        onChange={(e) => setUsePreciseDetection(e.target.checked)}
+                        className="accent-indigo-600 w-4 h-4"
+                      />
+                      精密検出（多段階・位置補正＋残存チェック）
+                    </label>
                   </div>
                 )}
               </div>
